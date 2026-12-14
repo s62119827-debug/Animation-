@@ -1,0 +1,83 @@
+name: Longform
+
+# Upload to the repo root: longform-kit.zip (once) and longform-project.zip (one per video).
+# Run:  Actions > Longform > Run workflow > menu 1 (preview) or 2 (full render).
+on:
+  workflow_dispatch:
+    inputs:
+      menu:
+        description: "1 = preview stills (contact sheet), 2 = full render (video + sound)"
+        type: choice
+        default: "1"
+        options:
+          - "1"
+          - "2"
+
+permissions:
+  contents: read
+
+jobs:
+  longform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack kit and project
+        run: |
+          set -e
+          if [ ! -f longform-kit.zip ]; then echo "::error::longform-kit.zip is not in the repo root. Upload it once."; exit 1; fi
+          if [ ! -f longform-project.zip ]; then echo "::error::longform-project.zip is not in the repo root. Upload the longform-project.zip Claude made."; exit 1; fi
+          rm -rf kit proj out && mkdir -p kit proj out
+          unzip -q -o longform-kit.zip -d kit
+          unzip -q -o longform-project.zip -d proj
+          K=$(find kit -name longform.py | head -1)
+          P=$(find proj -name project.json | head -1)
+          if [ -z "$K" ]; then echo "::error::longform.py is not inside longform-kit.zip"; exit 1; fi
+          if [ -z "$P" ]; then echo "::error::project.json is not inside longform-project.zip"; exit 1; fi
+          echo "KIT=$K" >> "$GITHUB_ENV"
+          echo "PROJ=$(dirname "$P")" >> "$GITHUB_ENV"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-cairo python3-numpy python3-pil python3-venv > /dev/null
+          python3 -m venv --system-site-packages .venv
+          . .venv/bin/activate
+          pip install -q faster-whisper || echo "::warning::faster-whisper could not be installed - pause detection will time the words instead"
+
+      - name: Cache whisper model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-small-v1
+
+      - name: Run
+        env:
+          MENU: ${{ inputs.menu }}
+        run: |
+          . .venv/bin/activate
+          if [ "$MENU" = "2" ]; then CMD=render; else CMD=preview; fi
+          set +e
+          python3 -I "$KIT" "$CMD" "$PROJ" out 2>&1 | tee out/log.txt
+          RC=${PIPESTATUS[0]}
+          {
+            echo "### Longform - $CMD"
+            echo '```'
+            tail -90 out/report.txt 2>/dev/null || tail -40 out/log.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $RC
+
+      - name: Save result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: longform-result
+          path: |
+            out/video.mp4
+            out/contact_sheet.png
+            out/report.txt
+          if-no-files-found: warn
+          compression-level: 0
+          
