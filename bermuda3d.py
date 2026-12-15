@@ -1,24 +1,26 @@
-"""Bermuda 3D demo: ship in a storm, built from code, rendered with Blender Cycles on CPU.
-usage: python bermuda3d.py --chunk 0 --chunks 8 --seconds 15 --out frames
-Every job renders its own slice of frames; the last job joins them (see workflow)."""
-import argparse, math, os, random
+"""Bermuda 3D, flat cartoon look (simple coloured shapes + dark outlines, soft light), built from code, rendered with Blender Cycles on CPU.
+Scenes follow the six story lines: 1 flight, 2 strange sky, 3 fog + ghost ship, 4 captain waves, 5 whirlpool + gull, 6 storm.
+usage: python bermuda3d.py --chunk 0 --chunks 8 --seconds 15 --out frames   (render 3D small + low fps; the workflow enlarges it to 1080p 30 fps)"""
+import argparse, math, os
+import numpy as np
 import bpy
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--chunk", type=int, default=0)
 ap.add_argument("--chunks", type=int, default=1)
 ap.add_argument("--seconds", type=float, default=15)
-ap.add_argument("--fps", type=int, default=24)
-ap.add_argument("--w", type=int, default=1280)
-ap.add_argument("--h", type=int, default=720)
-ap.add_argument("--samples", type=int, default=32)
+ap.add_argument("--fps", type=int, default=15)
+ap.add_argument("--w", type=int, default=960)
+ap.add_argument("--h", type=int, default=540)
+ap.add_argument("--samples", type=int, default=24)
 ap.add_argument("--out", default="frames")
 ap.add_argument("--seed", type=int, default=7)
-ap.add_argument("--build-only", action="store_true", help="build the scene, render nothing")
+ap.add_argument("--build-only", action="store_true")
+ap.add_argument("--still", type=float, default=-1, help="render only one still at this second (test)")
 A = ap.parse_args()
-rnd = random.Random(A.seed)
-FPS = A.fps
-TOTAL = int(A.seconds * FPS)
+FPS, TOTAL = A.fps, max(1, int(A.seconds * A.fps))
+WEIGHTS = [83, 60, 76, 55, 64, 71]            # relative length of the six story lines
+cum = np.cumsum(WEIGHTS) / float(sum(WEIGHTS))
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
@@ -26,232 +28,331 @@ sc.render.engine = "CYCLES"
 sc.cycles.device = "CPU"
 sc.cycles.samples = A.samples
 sc.cycles.use_denoising = True
-try:
-    sc.cycles.denoiser = "OPENIMAGEDENOISE"
-except Exception:
-    pass
-sc.cycles.max_bounces = 4
+sc.cycles.max_bounces = 3
 sc.cycles.diffuse_bounces = 2
-sc.cycles.glossy_bounces = 3
-sc.cycles.transmission_bounces = 2
+sc.cycles.glossy_bounces = 1
+sc.cycles.transmission_bounces = 0
 sc.cycles.volume_bounces = 0
-sc.cycles.volume_step_rate = 4.0
+sc.cycles.volume_step_rate = 3.0
 sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = A.w, A.h, 100
 sc.render.fps = FPS
 sc.render.image_settings.file_format = "PNG"
 sc.frame_start, sc.frame_end = 1, TOTAL
 try:
-    sc.view_settings.view_transform = "Filmic"
+    sc.view_settings.view_transform = "Standard"
 except Exception:
     pass
+try:                                              # dark cartoon outlines
+    sc.render.use_freestyle = True
+    sc.render.line_thickness = 1.6 * A.w / 960.0
+    vl = bpy.context.view_layer
+    vl.use_freestyle = True
+    ls = vl.freestyle_settings.linesets.new("outline")
+    ls.linestyle.color = (0.05, 0.06, 0.16)
+    ls.linestyle.thickness = 2.2
+except Exception as e:
+    print("outlines off:", e)
+
+# ---------------------------------------------------------------- helpers
+GROUPS = {k: [] for k in ("flight", "ghost", "whirl", "storm", "sea", "all")}
+MATS = {}
 
 
-def mat(name, col, rough=0.5, metal=0.0, emit=None, emit_s=0.0):
-    m = bpy.data.materials.new(name)
-    m.use_nodes = True
+def mat(name, col, emit=0.0):
+    m = MATS.get(name)
+    if m is None:
+        m = bpy.data.materials.new(name)
+        m.use_nodes = True
+        b = m.node_tree.nodes["Principled BSDF"]
+        b.inputs["Roughness"].default_value = 1.0
+        for k in ("Specular IOR Level", "Specular"):
+            if k in b.inputs:
+                b.inputs[k].default_value = 0.0
+        MATS[name] = m
     b = m.node_tree.nodes["Principled BSDF"]
-    b.inputs["Base Color"].default_value = col
-    b.inputs["Roughness"].default_value = rough
-    b.inputs["Metallic"].default_value = metal
+    b.inputs["Base Color"].default_value = col + (1,) if len(col) == 3 else col
     if emit:
-        b.inputs["Emission Color"].default_value = emit
-        b.inputs["Emission Strength"].default_value = emit_s
+        b.inputs["Emission Color"].default_value = col + (1,)
+        b.inputs["Emission Strength"].default_value = emit
     return m
 
 
-def put(o, m):
-    o.data.materials.append(m)
+def prim(kind, grp, col, loc=(0, 0, 0), scale=(1, 1, 1), rot=(0, 0, 0), parent=None, name="o", emit=0.0, **kw):
+    if kind == "cube":
+        bpy.ops.mesh.primitive_cube_add(size=1)
+    elif kind == "sphere":
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=0.5, segments=14, ring_count=8)
+    elif kind == "cyl":
+        bpy.ops.mesh.primitive_cylinder_add(radius=0.5, depth=1, vertices=kw.get("v", 12))
+    elif kind == "cone":
+        bpy.ops.mesh.primitive_cone_add(radius1=0.5, depth=1, vertices=kw.get("v", 12))
+    elif kind == "plane":
+        bpy.ops.mesh.primitive_plane_add(size=1)
+    o = bpy.context.object
+    o.name = name
+    o.location, o.scale, o.rotation_euler = loc, scale, rot
+    for p in o.data.polygons:
+        p.use_smooth = False
+    o.data.materials.append(mat(name + str(len(MATS)) if False else "m_%s_%s" % (name, "%02x%02x%02x" % tuple(int(c * 255) for c in col[:3])), col, emit))
+    if parent is not None:
+        o.parent = parent
+    GROUPS[grp].append(o)
+    GROUPS["all"].append(o)
     return o
 
 
-# ---------------------------------------------------------------- world: dark storm sky + fog
+def empty(grp, loc=(0, 0, 0), parent=None):
+    e = bpy.data.objects.new("e", None)
+    bpy.context.collection.objects.link(e)
+    e.location = loc
+    if parent is not None:
+        e.parent = parent
+    GROUPS[grp].append(e)
+    GROUPS["all"].append(e)
+    return e
+
+
+def show(grp, on):
+    for o in GROUPS[grp]:
+        o.hide_render = not on
+        o.hide_viewport = not on
+
+
+# ---------------------------------------------------------------- world: sky colour + fog (changed per scene)
 w = bpy.data.worlds.new("W")
 sc.world = w
 w.use_nodes = True
-nt = w.node_tree
-bg = nt.nodes["Background"]
-tc, gr, mp = nt.nodes.new("ShaderNodeTexCoord"), nt.nodes.new("ShaderNodeTexGradient"), nt.nodes.new("ShaderNodeMapping")
-ramp = nt.nodes.new("ShaderNodeValToRGB")
-mp.inputs["Rotation"].default_value = (0, math.radians(90), 0)
-nt.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
-nt.links.new(mp.outputs["Vector"], gr.inputs["Vector"])
-nt.links.new(gr.outputs["Fac"], ramp.inputs["Fac"])
-ramp.color_ramp.elements[0].position, ramp.color_ramp.elements[0].color = 0.0, (0.05, 0.07, 0.08, 1)
-ramp.color_ramp.elements[1].position, ramp.color_ramp.elements[1].color = 0.6, (0.012, 0.016, 0.022, 1)
-nt.links.new(ramp.outputs["Color"], bg.inputs["Color"])
-bg.inputs["Strength"].default_value = 1.0
-vol = nt.nodes.new("ShaderNodeVolumeScatter")
-vol.inputs["Density"].default_value = 0.004
-vol.inputs["Color"].default_value = (0.55, 0.65, 0.7, 1)
-nt.links.new(vol.outputs["Volume"], nt.nodes["World Output"].inputs["Volume"])
+WN = w.node_tree
+BG = WN.nodes["Background"]
+VOL = WN.nodes.new("ShaderNodeVolumeScatter")
+VOL.inputs["Color"].default_value = (0.85, 0.9, 0.95, 1)
+WN.links.new(VOL.outputs["Volume"], WN.nodes["World Output"].inputs["Volume"])
 
-# ---------------------------------------------------------------- ocean
-bpy.ops.mesh.primitive_plane_add(size=400, location=(0, 0, 0))
-sea = bpy.context.object
-sea.name = "Sea"
-bpy.ops.object.mode_set(mode="EDIT")
-bpy.ops.mesh.subdivide(number_cuts=1)
-bpy.ops.object.mode_set(mode="OBJECT")
-oc = sea.modifiers.new("Ocean", "OCEAN")
-oc.geometry_mode = "GENERATE"
-oc.resolution = 16
-oc.spatial_size = 60
-oc.repeat_x = oc.repeat_y = 6
-oc.wave_scale = 1.6
-oc.choppiness = 1.6
-oc.wind_velocity = 28
-oc.wave_alignment = 0.3
-oc.random_seed = A.seed
-try:
-    oc.use_foam = True
-    oc.foam_coverage = 0.45
-    oc.foam_layer_name = "foam"
-except Exception:
-    pass
-put(sea, mat("Water", (0.012, 0.045, 0.06, 1), rough=0.07))
-ms = sea.data.materials[0]
-ms.node_tree.nodes["Principled BSDF"].inputs["IOR"].default_value = 1.33
-try:
-    ms.node_tree.nodes["Principled BSDF"].inputs["Specular IOR Level"].default_value = 0.8
-except Exception:
-    pass
-
-# ---------------------------------------------------------------- ship (all primitives)
-ship = bpy.data.objects.new("Ship", None)
-bpy.context.collection.objects.link(ship)
-wood, dark, cloth = mat("Wood", (0.16, 0.08, 0.035, 1), 0.7), mat("Dark", (0.04, 0.03, 0.025, 1), 0.8), mat("Sail", (0.62, 0.58, 0.48, 1), 0.95)
+# ---------------------------------------------------------------- sea: low-poly faceted waves (flat shaded)
+N = 96
+SIZE = 320.0
+xs = np.linspace(-SIZE / 2, SIZE / 2, N)
+GX, GY = np.meshgrid(xs, xs)
+verts = [(float(x), float(y), 0.0) for y, x in zip(GY.ravel(), GX.ravel())]
+faces = [(j * N + i, j * N + i + 1, (j + 1) * N + i + 1, (j + 1) * N + i) for j in range(N - 1) for i in range(N - 1)]
+sea_me = bpy.data.meshes.new("sea")
+sea_me.from_pydata(verts, [], faces)
+sea_me.update()
+for p in sea_me.polygons:
+    p.use_smooth = False
+sea = bpy.data.objects.new("Sea", sea_me)
+bpy.context.collection.objects.link(sea)
+SEA_MAT = mat("sea", (0.1, 0.5, 0.75))
+sea.data.materials.append(SEA_MAT)
+R2 = np.hypot(GX, GY).ravel()
 
 
-def child(o, m=None):
-    o.parent = ship
-    if m:
-        put(o, m)
-    return o
+def sea_update(t, amp, speed, whirl):
+    ph = t * speed
+    z = (amp * (0.55 * np.sin(0.11 * GX + ph) + 0.4 * np.sin(0.09 * GY + 0.8 * ph + 1.3) + 0.25 * np.sin(0.2 * (GX + GY) + 1.4 * ph))).ravel()
+    if whirl > 0:                                   # funnel: depth grows to the centre, spiral ripples
+        ang = np.arctan2(GY, GX).ravel()
+        funnel = -whirl * np.exp(-R2 / 38.0)
+        z = z * (1 - 0.6 * np.exp(-R2 / 45.0)) + funnel + 0.9 * whirl / 8.0 * np.sin(5 * ang - 0.5 * R2 + 3 * t) * np.exp(-R2 / 70.0)
+    co = np.empty(N * N * 3, np.float32)
+    co[0::3], co[1::3], co[2::3] = GX.ravel(), GY.ravel(), z
+    sea_me.vertices.foreach_set("co", co)
+    sea_me.update()
 
 
-bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 0.9))
-hull = bpy.context.object
-hull.scale = (7.0, 2.0, 1.4)
-bpy.ops.object.transform_apply(scale=True)
-bv = hull.modifiers.new("b", "BEVEL")
-bv.width, bv.segments = 0.22, 3
-child(hull, wood)
-bpy.ops.mesh.primitive_cube_add(size=1, location=(-3.9, 0, 1.55))
-stern = bpy.context.object
-stern.scale = (1.8, 1.9, 1.6)
-child(stern, wood)
-bpy.ops.mesh.primitive_cone_add(vertices=4, radius1=1.45, depth=2.4, location=(3.8, 0, 0.95), rotation=(0, math.radians(90), math.radians(45)))
-child(bpy.context.object, wood)
-bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 1.65))
-deck = bpy.context.object
-deck.scale = (6.8, 2.0, 0.1)
-child(deck, dark)
-for i, (mx, mh, sw) in enumerate([(1.8, 8.5, 3.2), (-0.8, 10.0, 3.6), (-3.2, 7.0, 2.4)]):
-    bpy.ops.mesh.primitive_cylinder_add(radius=0.11, depth=mh, location=(mx, 0, 1.6 + mh / 2))
-    child(bpy.context.object, dark)
-    for k, (zf, sc_) in enumerate([(0.34, 1.0), (0.72, 0.8)]):
-        bpy.ops.mesh.primitive_plane_add(size=1, location=(mx + 0.05, 0, 1.6 + mh * zf + 0.9))
-        s = bpy.context.object
-        s.rotation_euler = (math.radians(90), 0, math.radians(90))
-        s.scale = (sw * sc_, mh * 0.27, 1)
-        lat = s.modifiers.new("bulge", "SIMPLE_DEFORM")
-        lat.deform_method, lat.angle, lat.deform_axis = "BEND", math.radians(26), "X"
-        child(s, cloth)
-        s.data.materials[0].use_backface_culling = False
-bpy.ops.mesh.primitive_uv_sphere_add(radius=0.18, location=(4.6, 0, 3.0))
-lamp_ball = bpy.context.object
-child(lamp_ball, mat("Lantern", (1, 0.6, 0.2, 1), 0.3, emit=(1, 0.55, 0.18, 1), emit_s=40))
-bpy.ops.object.light_add(type="POINT", location=(4.6, 0, 3.0))
-lan = bpy.context.object
-lan.data.energy, lan.data.color, lan.data.shadow_soft_size = 400, (1, 0.6, 0.25), 0.3
-lan.parent = ship
-
-# ---------------------------------------------------------------- Bermuda glow: a faint green ring far away
-bpy.ops.mesh.primitive_torus_add(major_radius=26, minor_radius=0.5, location=(-40, 150, 42), rotation=(math.radians(88), 0, 0))
-ring = bpy.context.object
-put(ring, mat("Ring", (0.1, 1, 0.5, 1), 0.5, emit=(0.1, 1, 0.55, 1), emit_s=9))
-bpy.ops.object.light_add(type="POINT", location=(-40, 130, 42))
-glow = bpy.context.object
-glow.data.energy, glow.data.color, glow.data.shadow_soft_size = 120000, (0.2, 1, 0.6), 8
-
-# ---------------------------------------------------------------- lights: moon + lightning
-bpy.ops.object.light_add(type="SUN", location=(0, 0, 50), rotation=(math.radians(62), 0, math.radians(35)))
+# ---------------------------------------------------------------- sky props: sun / clouds
+bpy.ops.object.light_add(type="SUN", rotation=(math.radians(50), 0, math.radians(35)))
 sun = bpy.context.object
-sun.data.color = (0.7, 0.8, 1.0)
-bpy.ops.object.light_add(type="SUN", location=(0, 0, 50), rotation=(math.radians(35), 0, math.radians(-130)))
-bolt = bpy.context.object
-bolt.data.color = (0.75, 0.85, 1.0)
+sun.data.angle = math.radians(12)
+clouds = []
+rs = np.random.RandomState(A.seed)
+for i in range(16):
+    cx, cy, cz = rs.uniform(-160, 160), rs.uniform(-120, 160), rs.uniform(26, 48)
+    root = empty("all", (cx, cy, cz))
+    for k in range(4):
+        prim("sphere", "all", (1, 1, 1), loc=(rs.uniform(-6, 6), rs.uniform(-3, 3), rs.uniform(-1, 2)), scale=tuple([rs.uniform(7, 12)] * 2 + [rs.uniform(5, 8)]), parent=root, name="cloud")
+    clouds.append((root, cx))
 
-FL = sorted(rnd.sample(range(int(TOTAL * 0.1), TOTAL - 6), max(2, int(A.seconds / 4))))
+# ---------------------------------------------------------------- the plane (scenes 1-2)
+plane = empty("flight")
+prim("sphere", "flight", (0.95, 0.95, 0.92), scale=(1.9, 0.9, 0.9), parent=plane, name="body")
+prim("cone", "flight", (0.9, 0.15, 0.15), loc=(1.15, 0, 0), scale=(0.7, 0.7, 0.5), rot=(0, math.radians(-90), 0), parent=plane, name="nose")
+prim("cube", "flight", (0.9, 0.15, 0.15), loc=(0, 0, 0), scale=(0.7, 3.8, 0.1), parent=plane, name="wing")
+prim("cube", "flight", (0.9, 0.15, 0.15), loc=(-0.95, 0, 0.1), scale=(0.4, 1.4, 0.06), parent=plane, name="tailw")
+prim("cube", "flight", (0.9, 0.15, 0.15), loc=(-0.95, 0, 0.35), scale=(0.4, 0.07, 0.6), parent=plane, name="fin")
+prim("sphere", "flight", (0.4, 0.75, 0.95), loc=(0.35, 0, 0.35), scale=(0.7, 0.55, 0.4), parent=plane, name="glass")
+prop = empty("flight", (1.45, 0, 0), plane)
+prim("cube", "flight", (0.15, 0.15, 0.2), scale=(0.06, 1.5, 0.1), parent=prop, name="blade")
+prim("cube", "flight", (0.15, 0.15, 0.2), scale=(0.06, 0.1, 1.5), parent=prop, name="blade2")
+
+# ---------------------------------------------------------------- ghost ship + captain (scenes 3-4) and storm ship (scene 6) share a builder
 
 
-def flash(f):
-    v = 0.0
-    for s in FL:
-        d = f - s
-        if 0 <= d < 8:
-            v = max(v, [1, .2, 1.4, .3, .9, .4, .15, .05][d])
-    return v
+def build_ship(grp, hull, sail, trim):
+    root = empty(grp)
+    prim("cube", grp, hull, loc=(0, 0, 0.7), scale=(7.5, 2.3, 1.5), parent=root, name="hull")
+    prim("cone", grp, hull, loc=(4.7, 0, 0.9), scale=(2.3, 2.3, 2.2), rot=(0, math.radians(90), math.radians(45)), parent=root, name="bow")
+    prim("cube", grp, trim, loc=(0, 0, 1.55), scale=(7.5, 2.4, 0.15), parent=root, name="rail")
+    prim("cube", grp, hull, loc=(-3.9, 0, 1.9), scale=(2.2, 2.2, 1.5), parent=root, name="stern")
+    for mx, mh in ((1.8, 7.0), (-0.9, 8.5)):
+        prim("cyl", grp, trim, loc=(mx, 0, 1.5 + mh / 2), scale=(0.28, 0.28, mh), parent=root, name="mast")
+        for zf in (0.38, 0.72):
+            prim("cube", grp, sail, loc=(mx + 0.2, 0, 1.5 + mh * zf), scale=(0.15, 3.4, mh * 0.27), parent=root, name="sail")
+    lan = prim("sphere", grp, (1.0, 0.8, 0.3), loc=(5.0, 0, 3.0), scale=(0.5, 0.5, 0.5), parent=root, name="lantern", emit=12)
+    return root
 
+
+ghost = build_ship("ghost", (0.55, 0.78, 0.8), (0.85, 0.93, 0.95), (0.35, 0.5, 0.55))
+cap = empty("ghost", (1.0, 0.7, 1.7), ghost)
+prim("cyl", "ghost", (0.2, 0.3, 0.5), loc=(0, 0, 0.55), scale=(0.75, 0.75, 1.1), parent=cap, name="coat")
+prim("sphere", "ghost", (0.98, 0.8, 0.65), loc=(0, 0, 1.45), scale=(0.7, 0.7, 0.7), parent=cap, name="head")
+prim("sphere", "ghost", (0.95, 0.95, 0.95), loc=(0.28, 0, 1.25), scale=(0.5, 0.55, 0.45), parent=cap, name="beard")
+prim("cyl", "ghost", (0.12, 0.17, 0.3), loc=(0, 0, 1.85), scale=(0.95, 0.95, 0.12), parent=cap, name="hatbrim")
+prim("cyl", "ghost", (0.12, 0.17, 0.3), loc=(0, 0, 2.05), scale=(0.62, 0.62, 0.4), parent=cap, name="hat")
+prim("sphere", "ghost", (0.05, 0.05, 0.08), loc=(0.33, 0.14, 1.5), scale=(0.1, 0.1, 0.1), parent=cap, name="eye")
+prim("sphere", "ghost", (0.05, 0.05, 0.08), loc=(0.33, -0.14, 1.5), scale=(0.1, 0.1, 0.1), parent=cap, name="eye")
+arm = empty("ghost", (0, 0.5, 1.0), cap)
+prim("cyl", "ghost", (0.2, 0.3, 0.5), loc=(0, 0.35, 0.0), scale=(0.28, 0.28, 0.9), rot=(math.radians(90), 0, 0), parent=arm, name="arm")
+prim("sphere", "ghost", (0.98, 0.8, 0.65), loc=(0, 0.85, 0), scale=(0.3, 0.3, 0.3), parent=arm, name="hand")
+STORMSHIP = build_ship("storm", (0.55, 0.3, 0.18), (0.9, 0.85, 0.7), (0.3, 0.18, 0.1))
+
+# ---------------------------------------------------------------- whirlpool gull (scene 5)
+gull = empty("whirl")
+prim("sphere", "whirl", (1, 1, 1), scale=(0.9, 0.45, 0.45), parent=gull, name="gbody")
+prim("cone", "whirl", (1.0, 0.7, 0.2), loc=(0.5, 0, 0), scale=(0.18, 0.18, 0.35), rot=(0, math.radians(90), 0), parent=gull, name="beak")
+wingL, wingR = empty("whirl", (0, 0.2, 0.05), gull), empty("whirl", (0, -0.2, 0.05), gull)
+prim("cube", "whirl", (0.92, 0.92, 0.95), loc=(0, 0.7, 0), scale=(0.55, 1.4, 0.06), parent=wingL, name="wing")
+prim("cube", "whirl", (0.92, 0.92, 0.95), loc=(0, -0.7, 0), scale=(0.55, 1.4, 0.06), parent=wingR, name="wing")
+# storm clouds (scene 6): big dark blobs
+dark = []
+for i in range(9):
+    root = empty("storm", (rs.uniform(-60, 60), rs.uniform(10, 90), rs.uniform(24, 36)))
+    for k in range(4):
+        prim("sphere", "storm", (0.22, 0.24, 0.32), loc=(rs.uniform(-8, 8), rs.uniform(-4, 4), rs.uniform(-1, 3)), scale=tuple([rs.uniform(11, 17)] * 2 + [rs.uniform(7, 10)]), parent=root, name="dcloud")
 
 # ---------------------------------------------------------------- camera
 bpy.ops.object.camera_add()
 cam = bpy.context.object
-cam.data.lens = 28
-cam.data.dof.use_dof = False
+cam.data.lens = 32
 sc.camera = cam
 
 
-def cam_at(t):
-    """t 0..1: slow orbit that pushes in, with a gentle handheld sway"""
-    ang = math.radians(-62 + 130 * t)
-    r = 38 - 14 * t
-    x, y = r * math.sin(ang), -r * math.cos(ang)
-    z = 6.5 + 2.0 * math.sin(t * 3.1) + 0.12 * math.sin(t * 90)
-    return (x, y, z), (6.0 + 0.4 * math.sin(t * 5), 2.8)
+def aim(obj, tgt):
+    from mathutils import Vector
+    d = Vector(tgt) - obj.location
+    obj.rotation_euler = d.to_track_quat("-Z", "Y").to_euler()
 
 
-# ---------------------------------------------------------------- per-frame state
-def wave_height(x, y, tt):
-    """cheap analytic stand-in for the ocean height under the ship (used only for bobbing)"""
-    return 0.9 * math.sin(0.55 * x + 1.2 * tt) + 0.7 * math.sin(0.4 * y + 0.9 * tt + 1.3) + 0.35 * math.sin(0.9 * (x + y) + 2.1 * tt)
+# per scene: sky colour, fog density, sea colour, sea amplitude/speed, sun colour/strength
+LOOK = [
+    dict(sky=(0.45, 0.75, 1.0), fog=0.002, sea=(0.1, 0.5, 0.78), amp=0.7, spd=1.2, sunc=(1, 0.95, 0.85), suns=3.0, ws=1.1),
+    dict(sky=(0.6, 0.5, 0.9), fog=0.004, sea=(0.15, 0.45, 0.6), amp=0.9, spd=1.5, sunc=(1, 0.8, 0.9), suns=2.4, ws=1.0),
+    dict(sky=(0.62, 0.7, 0.72), fog=0.045, sea=(0.35, 0.5, 0.55), amp=0.4, spd=0.8, sunc=(0.9, 0.95, 1), suns=1.2, ws=1.3),
+    dict(sky=(0.62, 0.7, 0.72), fog=0.04, sea=(0.35, 0.5, 0.55), amp=0.4, spd=0.8, sunc=(0.9, 0.95, 1), suns=1.2, ws=1.3),
+    dict(sky=(0.36, 0.32, 0.5), fog=0.006, sea=(0.08, 0.22, 0.4), amp=1.0, spd=1.6, sunc=(0.8, 0.8, 1), suns=1.6, ws=0.9),
+    dict(sky=(0.14, 0.16, 0.24), fog=0.01, sea=(0.06, 0.2, 0.32), amp=2.6, spd=2.6, sunc=(0.7, 0.8, 1), suns=0.8, ws=0.5),
+]
+FLASH = [int(TOTAL * f) for f in (0.86, 0.93, 0.97)]
+
+
+def scene_of(f):
+    x = (f - 1) / max(1, TOTAL)
+    return int(np.searchsorted(cum, x, side="right")), (x - (cum[int(np.searchsorted(cum, x, side="right")) - 1] if np.searchsorted(cum, x, side="right") > 0 else 0)) / (WEIGHTS[min(5, int(np.searchsorted(cum, x, side="right")))] / float(sum(WEIGHTS)))
+
+
+def mix(a, b, t):
+    return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
 
 
 def set_frame(f):
     sc.frame_set(f)
-    tt = f / FPS
-    oc.time = tt * 0.85
-    pitch = 0.07 * math.sin(tt * 1.3) + 0.03 * math.sin(tt * 3.1)
-    roll = 0.11 * math.sin(tt * 1.1 + 0.8) + 0.04 * math.sin(tt * 2.7)
-    ship.location = (0, 0, 0.35 + 0.35 * math.sin(tt * 1.15) + 0.12 * math.sin(tt * 2.9))
-    ship.rotation_euler = (roll, pitch, math.radians(12) + 0.03 * math.sin(tt * 0.5))
-    (cx, cy, cz), (_, _) = cam_at((f - 1) / max(1, TOTAL - 1))
-    cam.location = (cx, cy, cz)
-    d = (ship.location[0] - cx, ship.location[1] - cy, ship.location[2] + 4.2 - cz)
-    # aim: point camera at the ship (track-to without a constraint)
-    from mathutils import Vector
-    dirv = Vector(d)
-    cam.rotation_euler = dirv.to_track_quat("-Z", "Y").to_euler()
-    k = flash(f)
-    bolt.data.energy = 14 * k
-    sun.data.energy = 0.9
-    glow.data.energy = 120000 * (0.8 + 0.3 * math.sin(tt * 2.2))
-    ring.rotation_euler[2] = tt * 0.35
-    world_s = 1.0 + 6.0 * k
-    w.node_tree.nodes["Background"].inputs["Strength"].default_value = world_s
+    t = f / FPS
+    si, u = scene_of(f)
+    si = min(5, si)
+    u = max(0.0, min(1.0, u))
+    L = LOOK[si]
+    sky = L["sky"] if si != 1 else mix(LOOK[0]["sky"], LOOK[1]["sky"], u)     # the sky turns strange during line 2
+    BG.inputs["Color"].default_value = sky + (1,)
+    k = 0.0
+    if si == 5:
+        for fl in FLASH:
+            d = f - fl
+            if 0 <= d < 3:
+                k = max(k, (1.0, 0.2, 0.8)[d])
+    BG.inputs["Strength"].default_value = L["ws"] + 3.0 * k
+    VOL.inputs["Density"].default_value = L["fog"]
+    sun.data.energy = L["suns"] + 6 * k
+    sun.data.color = L["sunc"]
+    SEA_MAT.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = L["sea"] + (1,)
+    sea_update(t, L["amp"], L["spd"], 9.0 if si == 4 else 0.0)
+    sea.location = (0, 0, 0)
+    for g, on in (("flight", si in (0, 1)), ("ghost", si in (2, 3)), ("whirl", si == 4), ("storm", si == 5)):
+        show(g, on)
+    for root, cx in clouds:                                    # light clouds drift (hidden in the storm)
+        root.location.x = ((cx - 9 * t + 200) % 400) - 200 if si in (0, 1) else cx
+        root.hide_render = si not in (0, 1, 4)
+    for o in GROUPS["all"]:
+        if o.name.startswith("cloud"):
+            o.hide_render = si not in (0, 1, 4)
+    if si in (0, 1):
+        plane.location = (0, 0, 9 + 0.5 * math.sin(t * 1.3))
+        plane.rotation_euler = (0.35 * math.sin(t * 0.9) * (1 + 1.5 * (si == 1) * u), 0.05 * math.sin(t * 1.7), math.radians(0))
+        prop.rotation_euler[0] = t * 60
+        a = math.radians(-35 + 70 * (u if si == 0 else 1 + u) / 2)
+        cam.location = (9 * math.sin(a) + 2, -12 * math.cos(a), 10.5)
+        aim(cam, (plane.location[0], 0, plane.location[2] + 0.2))
+    elif si in (2, 3):
+        bob = 0.3 * math.sin(t * 1.4)
+        ghost.location = (0, 0, 0.2 + bob)
+        ghost.rotation_euler = (0.05 * math.sin(t * 1.1), 0.04 * math.sin(t * 1.7), math.radians(25))
+        arm.rotation_euler = (0, math.radians(-120) + 0.45 * math.sin(t * 6), 0)      # waving arm
+        if si == 2:
+            cam.location = (30 - 9 * u, -34 + 8 * u, 5.5)
+            aim(cam, (0, 0, 3.5))
+        else:
+            cam.location = (9 - 2 * u, -11 + 2 * u, 5.6)
+            aim(cam, (0.8, 0.6, 3.2))
+    elif si == 4:
+        ang = t * 0.5
+        gull.location = (24 * math.cos(ang), 24 * math.sin(ang), 22 + 1.5 * math.sin(t * 2))
+        gull.rotation_euler = (0, 0, ang + math.pi / 2)
+        wingL.rotation_euler[0] = 0.6 * math.sin(t * 9)
+        wingR.rotation_euler[0] = -0.6 * math.sin(t * 9)
+        a2 = math.radians(-70 + 20 * u)
+        cam.location = (46 * math.sin(a2), -46 * math.cos(a2), 30 - 6 * u)
+        aim(cam, (0, 0, 2))
+    else:
+        STORMSHIP.location = (0, 0, 0.6 + 1.1 * math.sin(t * 1.6))
+        STORMSHIP.rotation_euler = (0.22 * math.sin(t * 1.3), 0.12 * math.sin(t * 1.9 + 1), math.radians(18))
+        cam.location = (22 - 5 * u, -26 + 4 * u, 6.5)
+        aim(cam, (0, 0, 3.2))
+    cam.location.z += 0.0
 
 
 set_frame(1)
 if A.build_only:
-    print("BUILD OK objects:", len(bpy.data.objects), "frames:", TOTAL, "lightning at:", FL)
+    print("BUILD OK objects:", len(bpy.data.objects), "frames:", TOTAL, "scenes at frames:", [int(c * TOTAL) for c in cum])
     raise SystemExit
 
 os.makedirs(A.out, exist_ok=True)
+if A.still >= 0:
+    f = max(1, min(TOTAL, int(A.still * FPS) + 1))
+    set_frame(f)
+    sc.render.filepath = os.path.join(A.out, "still_%04d.png" % f)
+    bpy.ops.render.render(write_still=True)
+    raise SystemExit
 per = math.ceil(TOTAL / A.chunks)
 a, b = A.chunk * per + 1, min(TOTAL, (A.chunk + 1) * per)
 print(f"chunk {A.chunk + 1}/{A.chunks}: frames {a}-{b} of {TOTAL}")
 for f in range(a, b + 1):
     path = os.path.join(A.out, f"{f:04d}.png")
+    if os.path.exists(path):
+        continue
+    set_frame(f)
+    sc.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+    print("done", f, flush=True)
+png")
     if os.path.exists(path):
         continue
     set_frame(f)
