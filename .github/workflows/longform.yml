@@ -44,7 +44,7 @@ jobs:
           sudo apt-get install -y -qq ffmpeg python3-cairo python3-numpy python3-pil python3-venv > /dev/null
           python3 -m venv --system-site-packages .venv
           . .venv/bin/activate
-          pip install -q faster-whisper || echo "::warning::faster-whisper could not be installed - pause detection will time the words instead"
+          pip install -q faster-whisper "huggingface_hub<1.0" || echo "::warning::faster-whisper could not be installed - pause detection will time the words instead"
 
       - name: Cache whisper model
         uses: actions/cache@v4
@@ -80,4 +80,3 @@ jobs:
             out/report.txt
           if-no-files-found: warn
           compression-level: 0
-          
