@@ -72,12 +72,12 @@ nt = w.node_tree
 bg = nt.nodes["Background"]
 tc, gr, mp = nt.nodes.new("ShaderNodeTexCoord"), nt.nodes.new("ShaderNodeTexGradient"), nt.nodes.new("ShaderNodeMapping")
 ramp = nt.nodes.new("ShaderNodeValToRGB")
-mp.inputs["Rotation"].default_value = (0, math.radians(-90), 0)
+mp.inputs["Rotation"].default_value = (0, math.radians(90), 0)
 nt.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
 nt.links.new(mp.outputs["Vector"], gr.inputs["Vector"])
 nt.links.new(gr.outputs["Fac"], ramp.inputs["Fac"])
-ramp.color_ramp.elements[0].position, ramp.color_ramp.elements[0].color = 0.42, (0.05, 0.07, 0.08, 1)
-ramp.color_ramp.elements[1].position, ramp.color_ramp.elements[1].color = 0.62, (0.012, 0.016, 0.022, 1)
+ramp.color_ramp.elements[0].position, ramp.color_ramp.elements[0].color = 0.0, (0.05, 0.07, 0.08, 1)
+ramp.color_ramp.elements[1].position, ramp.color_ramp.elements[1].color = 0.6, (0.012, 0.016, 0.022, 1)
 nt.links.new(ramp.outputs["Color"], bg.inputs["Color"])
 bg.inputs["Strength"].default_value = 1.0
 vol = nt.nodes.new("ShaderNodeVolumeScatter")
@@ -132,8 +132,9 @@ def child(o, m=None):
 bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 0.9))
 hull = bpy.context.object
 hull.scale = (7.0, 2.0, 1.4)
+bpy.ops.object.transform_apply(scale=True)
 bv = hull.modifiers.new("b", "BEVEL")
-bv.width, bv.segments = 0.35, 3
+bv.width, bv.segments = 0.22, 3
 child(hull, wood)
 bpy.ops.mesh.primitive_cube_add(size=1, location=(-3.9, 0, 1.55))
 stern = bpy.context.object
